@@ -1,0 +1,41 @@
+{
+  "name": "codex-antigravity-mcp",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "NtTestAlert",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "antigravity",
+    "agy",
+    "codex",
+    "code-review"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "zod": "^3.25.0"
+  },
+  "bin": {
+    "codex-antigravity-mcp": "dist/index.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=20.3"
+  },
+  "description": "Local MCP bridge for the official Antigravity CLI",
+  "type": "module",
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "test": "npm run build && node --test --test-concurrency=1 test/bridge.test.mjs test/quotaCard.test.mjs",
+    "test:live": "npm run build && node test/live.mjs"
+  }
+}
