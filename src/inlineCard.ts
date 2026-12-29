@@ -98,7 +98,8 @@ export const cardHtml = String.raw`<!doctype html>
         if (quotaRequested || !canCallTools || !result?.session_id || result.error) return;
         quotaRequested = true;
         quotaRequest = 'agy-quota-' + (++requestSeq);
-        const args = input?.profile ? { profile: input.profile } : {};
+        const profile = result.profile_override ?? input?.profile;
+        const args = profile ? { profile } : {};
         send({ id: quotaRequest, method: 'tools/call', params: { name: 'agy_get_quota', arguments: args } });
       };
       const resetTime = value => {
@@ -197,15 +198,19 @@ export const cardHtml = String.raw`<!doctype html>
         return true;
       };
       const finishOutput = result => {
-        const answer = typeof result.answer === 'string' && result.answer ? result.answer : (result.error || 'No output');
-        if (!streamNodes.length) { setOutput(answer, false); return; }
+        const answer = result.answer || result.error || 'No output';
+        if (!streamNodes.length) {
+          if (haveOutput && !result.answer) setOutput('\n' + answer, true);
+          else setOutput(answer, false);
+          return;
+        }
         streamSegments?.forEach((segment, index) => {
           if (segment.type === 'actions' && segment.actions?.some(action => action.state === 'running')) {
             streamNodes[index].textContent = actionSummary(segment.actions.map(action => action.state === 'running' ? { ...action, state: 'stopped' } : action));
           }
         });
         const last = streamSegments?.at(-1);
-        if (last?.type === 'text') streamNodes[streamNodes.length - 1].textContent = answer;
+        if (last?.type === 'text' && result.answer) streamNodes[streamNodes.length - 1].textContent = answer;
         else { const node = document.createElement('div'); node.className = 'stream-entry'; node.textContent = answer; output.appendChild(node); streamNodes.push(node); }
         if (follow) output.scrollTop = output.scrollHeight;
       };
@@ -224,9 +229,20 @@ export const cardHtml = String.raw`<!doctype html>
         }, 5000);
       });
       const stopPolling = () => { polling = false; clearTimeout(timer); pollRequest = undefined; };
-      const schedule = () => { if (polling && !finished) timer = setTimeout(poll, 700); };
+      const schedule = (delay = 700) => { if (polling && !finished) timer = setTimeout(poll, delay); };
+      const unavailable = expired => {
+        stopPolling(); hideCancel();
+        status.textContent = expired ? 'Run expired or unavailable' : runId ? 'Live output unavailable · use agy_wait' : 'Running · live output unavailable';
+        resize();
+      };
+      const retry = () => {
+        pollRequest = undefined;
+        if (++missingPolls >= 5) { unavailable(false); return; }
+        status.textContent = 'Reconnecting…';
+        schedule(700 * 2 ** (missingPolls - 1));
+      };
       const poll = () => {
-        if (!polling || finished || !input || (runId === undefined && callId === undefined)) return;
+        if (!polling || finished || (runId === undefined && (!input || callId === undefined))) return;
         pollRequest = 'agy-live-' + (++requestSeq);
         const revision = streamRevision < 0 ? {} : { stream_revision: streamRevision };
         const args = runId !== undefined ? { run_id: runId, offset, ...revision } : {
@@ -234,8 +250,7 @@ export const cardHtml = String.raw`<!doctype html>
           ...(input.session_id === undefined ? {} : { session_id: input.session_id }), offset, ...revision,
         };
         send({ id: pollRequest, method: 'tools/call', params: { name: runId !== undefined ? 'agy_run_status' : 'agy_ui_status', arguments: args } });
-        timer = setTimeout(() => { if (pollRequest) { stopPolling(); status.textContent = 'Running · live output unavailable';
-          } }, 5000);
+        timer = setTimeout(() => { if (pollRequest) retry(); }, 5000);
       };
       const timeout = setTimeout(() => { if (!ready) status.textContent = 'Host did not initialize card'; }, 5000);
       const receive = event => {
@@ -275,9 +290,10 @@ export const cardHtml = String.raw`<!doctype html>
           const response = message.result;
           let data = response?.structuredContent;
           if (!data && response?.content?.[0]?.type === 'text') { try { data = JSON.parse(response.content[0].text); } catch {} }
-          if (message.error || response?.isError) { stopPolling(); status.textContent = 'Running · live output unavailable';
-            return; }
+          if (message.error?.code === -32601) { unavailable(false); return; }
+          if (message.error || response?.isError || typeof data?.available !== 'boolean') { retry(); return; }
           if (data?.available) {
+            if (missingPolls) status.textContent = 'Running';
             missingPolls = 0;
             showRunInfo(data);
             renderStream(data);
@@ -295,9 +311,8 @@ export const cardHtml = String.raw`<!doctype html>
               status.textContent = data.status === 'cancelled' ? 'Cancelled' : data.status === 'failed' ? 'Failed' : 'Complete';
               save(); resize(); return;
             }
-          } else if (++missingPolls >= 8) {
-            stopPolling(); status.textContent = 'Running · live output unavailable';
-            return;
+          } else if (runId !== undefined || ++missingPolls >= 8) {
+            unavailable(runId !== undefined); return;
           }
           schedule(); return;
         }
@@ -306,6 +321,7 @@ export const cardHtml = String.raw`<!doctype html>
           case 'ui/notifications/tool-input-partial':
           case 'ui/notifications/tool-input':
             input = params.arguments ?? {}; showPrompt(input.prompt);
+            if (!finished && input.turbo === true && runId === undefined) showRunInfo(input);
             if (!finished && runId === undefined) json.textContent = format({ input });
             if (!finished) status.textContent = polling ? 'Running' : 'Running · live output unavailable';
             if (message.method === 'ui/notifications/tool-input' && polling && !timer) schedule();
@@ -319,7 +335,7 @@ export const cardHtml = String.raw`<!doctype html>
             }
             if (typeof result?.run_id === 'string' && result.status === 'working') {
               if (finished || runId === result.run_id) break;
-              stopPolling(); runId = result.run_id; offset = 0; streamRevision = -1;
+              stopPolling(); runId = result.run_id; offset = 0; streamRevision = -1; missingPolls = 0;
               json.textContent = format({ input, start: result });
               polling = canCallTools;
               cancel.hidden = !canCallTools; cancel.disabled = false; cancel.textContent = 'Cancel';
@@ -329,17 +345,17 @@ export const cardHtml = String.raw`<!doctype html>
               break;
             }
             finished = true; stopPolling();
-            hideCancel(); showRunInfo({ elapsed_sec: result?.duration_sec, model: lastModel ?? input?.model, effort: lastEffort ?? input?.effort, turbo: result?.turbo });
+            hideCancel(); showRunInfo({ elapsed_sec: result?.duration_sec, model: result?.model ?? lastModel ?? input?.model, effort: result?.effort ?? lastEffort ?? input?.effort, turbo: result?.turbo });
             json.textContent = format({ input, result });
             const failed = params.isError || result?.error;
             finishOutput(result ?? {});
             requestQuota(result);
-            status.textContent = failed ? 'Failed' : 'Complete';
+            status.textContent = result?.cancelled ? 'Cancelled' : failed ? 'Failed' : 'Complete';
             save(); break;
           }
           case 'ui/notifications/tool-cancelled':
             finished = true; stopPolling(); hideCancel(); status.textContent = 'Cancelled';
-            setOutput(params.reason ?? 'Tool call cancelled', false); break;
+            finishOutput({ error: params.reason ?? 'Tool call cancelled' }); break;
           case 'ui/notifications/host-context-changed': context(params); break;
           case 'ping': if (message.id !== undefined) send({ id: message.id, result: {} }); break;
           case 'ui/resource-teardown':

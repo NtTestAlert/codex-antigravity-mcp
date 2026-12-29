@@ -28,18 +28,20 @@ export async function prepareProfile(profile: Profile = defaultProfile) {
 }
 
 export function profileEnv(profile: Profile = defaultProfile): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, AGY_BRIDGE_PROFILE: profile };
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) if (/^AGY_BRIDGE_PROFILE$/i.test(key)) delete env[key];
+  env.AGY_BRIDGE_PROFILE = profile;
   if (profile === 'isolated') {
     const { home } = profilePaths(profile);
     // Remove case variants too. Windows may pass only the first spelling to a child.
     for (const key of Object.keys(env)) {
-      if (/^(HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|XDG_(CONFIG|DATA|CACHE|STATE)_HOME|GEMINI_CLI_HOME|GEMINI_HOME|ANTIGRAVITY_HOME|AGY_HOME)$/i.test(key)) delete env[key];
+      if (/^(HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|HOMESHARE|APPDATA|LOCALAPPDATA|XDG_(CONFIG|DATA|CACHE|STATE)_HOME|GEMINI_CLI_HOME|GEMINI_HOME|ANTIGRAVITY_HOME|AGY_HOME)$/i.test(key)) delete env[key];
     }
     Object.assign(env, { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home,'.config'),
       XDG_DATA_HOME: path.join(home,'.local','share'), XDG_CACHE_HOME: path.join(home,'.cache'), XDG_STATE_HOME: path.join(home,'.local','state') });
     if (process.platform === 'win32') {
-      Object.assign(env, { HOMEDRIVE: path.parse(home).root.slice(0,-1), HOMEPATH: home.slice(path.parse(home).root.length - 1),
-        LOCALAPPDATA: path.join(home,'AppData','Local'), APPDATA: path.join(home,'AppData','Roaming') });
+      if (/^[A-Za-z]:/.test(home)) Object.assign(env, { HOMEDRIVE: home.slice(0,2), HOMEPATH: home.slice(2) });
+      Object.assign(env, { LOCALAPPDATA: path.join(home,'AppData','Local'), APPDATA: path.join(home,'AppData','Roaming') });
     }
   }
   return env;

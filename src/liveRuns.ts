@@ -5,7 +5,7 @@ export type RunIdentity = { prompt: string; cwd?: string; session_id?: string };
 type Action = { id: string; kind: string; state: 'running' | 'done' | 'failed' | 'stopped' };
 type Segment = { type: 'text'; text: string } | { type: 'actions'; actions: Action[] };
 type LiveRun = { identity: RunIdentity; text: string; truncated: boolean; startedAt: number; finishedAt?: number; segments: Segment[]; revision: number; actionCount: number;
-  phase: string; model?: string; effort?: string };
+  phase: string; model?: string; effort?: string; turbo?: boolean };
 const runs = new Map<RequestId, LiveRun>();
 
 // Request IDs are unique within an MCP connection. Match the tool input too, so
@@ -15,6 +15,7 @@ export function startLiveRun(id: RequestId | undefined, identity: RunIdentity) {
   const run: LiveRun = { identity, text: '', truncated: false, startedAt: Date.now(), phase: 'Waiting', segments: [], revision: 0, actionCount: 0 };
   runs.set(id, run);
   return {
+    phase: () => run.phase,
     append(text: string, newBlock = false) {
       if (run.truncated) return;
       const last = run.segments.at(-1);
@@ -44,7 +45,7 @@ export function startLiveRun(id: RequestId | undefined, identity: RunIdentity) {
         if (action) { action.state = failed ? 'failed' : 'done'; run.revision++; return; }
       }
     },
-    update(info: { phase?: string; model?: string; effort?: string }) { Object.assign(run, info); },
+    update(info: { phase?: string; model?: string; effort?: string; turbo?: boolean }) { Object.assign(run, info); },
     finish() { run.finishedAt ??= Date.now(); for (const segment of run.segments) if (segment.type === 'actions') for (const action of segment.actions) {
       if (action.state === 'running') { action.state = 'stopped'; run.revision++; }
     } },
@@ -59,6 +60,6 @@ export function readLiveRun(id: RequestId, identity: RunIdentity, offset: number
   if (offset > run.text.length) return { available: false };
   return { available: true, text: run.text.slice(offset), next_offset: run.text.length, truncated: run.truncated,
     elapsed_sec: Math.max(0, (run.finishedAt ?? Date.now()) - run.startedAt) / 1000,
-    phase: run.phase, ...(knownRevision === run.revision ? {} : { segments: run.segments }), revision: run.revision,
+    phase: run.phase, turbo: run.turbo, ...(knownRevision === run.revision ? {} : { segments: run.segments }), revision: run.revision,
     ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}) };
 }

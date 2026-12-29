@@ -9,9 +9,11 @@ import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { cardMeta, registerInlineCard } from './inlineCard.js';
 import { startLiveRun, readLiveRun } from './liveRuns.js';
+import { makeRoom, waitProgress } from './interactive.js';
+import { SharedRequest } from './sharedRequest.js';
 import { spawn } from 'node:child_process';
 import { askShape, followShape, startShape, type Input, turn, execute } from './runner.js';
-import { isolated, home, state, executable, profileEnv, prepareProfile, command, defaultProfile, type Profile } from './profile.js';
+import { isolated, home, state, executable, profileEnv, prepareProfile, command, defaultProfile, profilePaths, type Profile } from './profile.js';
 
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const configFile = path.join(state, 'config.json');
@@ -56,13 +58,14 @@ function result(out: Record<string, unknown>, input: Input) {
 
 async function invoke(input: Input, extra: Extra, live?: ReturnType<typeof startLiveRun>) {
   const turbo = input.turbo ?? config.turbo;
+  live?.update({ turbo });
   const started = Date.now();
   const token = extra._meta?.progressToken;
   const output = await turn({ ...input, turbo }, AbortSignal.any([shutdown.signal, extra.signal]), live, message => {
     if (token !== undefined) void extra.sendNotification({ method: 'notifications/progress', params: {
       progressToken: token, progress: Math.max(1,Date.now()-started), message } }).catch(() => {});
   });
-  return result({ ...output, turbo }, input);
+  return result({ ...output, turbo, ...(input.profile ? { profile_override: input.profile } : {}) }, input);
 }
 
 function createServer(uiEnabled: boolean) {
@@ -115,7 +118,7 @@ if (uiEnabled) server.registerTool('agy_start', {
   if (input.session_id && input.mode !== undefined) {
     return bad('Follow-ups retain the session execution mode; do not pass them again.');
   }
-  if (interactiveRuns.size >= MAX_INTERACTIVE_RUNS) return bad('Too many retained interactive runs. Use the blocking tools or retry after completed runs expire.');
+  if (!makeRoom(interactiveRuns, MAX_INTERACTIVE_RUNS)) return bad('Too many active interactive runs. Wait for one to finish.');
   const runId = randomUUID();
   const live = startLiveRun(runId, { prompt: input.prompt, cwd: input.cwd, session_id: input.session_id });
   if (!live) return bad('Could not allocate a live run.');
@@ -129,6 +132,9 @@ if (uiEnabled) server.registerTool('agy_start', {
   void execution.then(response => {
     live.finish();
     run.result = response;
+    // Keep completed results ordered by finish time for eviction.
+    interactiveRuns.delete(runId);
+    interactiveRuns.set(runId, run);
     run.expiry = setTimeout(() => { if (interactiveRuns.get(runId) === run) { interactiveRuns.delete(runId); live.close(); } }, INTERACTIVE_RETENTION_MS);
     run.expiry.unref();
   }).finally(() => { inflight.delete(execution); activeRuns.delete(execution); onRunFinished(); });
@@ -146,11 +152,12 @@ server.registerTool('agy_wait', {
 }, async ({ run_id }, extra) => {
   const run = interactiveRuns.get(run_id);
   if (!run) return { isError: true, content: [{ type: 'text' as const, text: 'Unknown or expired run_id. Interactive runs belong to the same MCP server connection.' }] };
-  const abort = () => run.controller.abort();
+  const abort = () => { if (!run.result) run.controller.abort(); };
+  const progress = run.result ? undefined : waitProgress(extra, run.live.phase);
   extra.signal.addEventListener('abort', abort, { once: true });
   if (extra.signal.aborted) abort();
   try { return await run.promise; }
-  finally { extra.signal.removeEventListener('abort', abort); }
+  finally { clearInterval(progress); extra.signal.removeEventListener('abort', abort); }
 });
 server.registerTool('agy_cancel', {
   title: 'Cancel Antigravity run', description: 'Cancel an active interactive run created by agy_start. Use agy_wait to retrieve its final cancellation result.',
@@ -173,7 +180,7 @@ server.registerTool('agy_run_status', {
   if (!run) return { content: [{ type: 'text' as const, text: JSON.stringify({ available: false }) }], structuredContent: { available: false } };
   const liveData = readLiveRun(run_id, { prompt: run.input.prompt, cwd: run.input.cwd, session_id: run.input.session_id }, offset, stream_revision);
   const data = { ...liveData,
-    status: run.result ? (run.result.isError ? (run.controller.signal.aborted ? 'cancelled' : 'failed') : 'completed') : run.controller.signal.aborted ? 'cancelling' : 'working',
+    status: run.result ? (run.result.isError ? (run.result.structuredContent.cancelled ? 'cancelled' : 'failed') : 'completed') : run.controller.signal.aborted ? 'cancelling' : 'working',
     ...(run.result ? { result: run.result.structuredContent } : {}) };
   return { content: [{ type: 'text' as const, text: JSON.stringify(data) }], structuredContent: data };
 });
@@ -185,11 +192,11 @@ for (const [name, args, title] of [
   ['agy_get_quota', ['usage', '--json'], 'Get Antigravity model quota'],
 ] as const) {
   const cache = new Map<Profile, { until: number; text: string }>();
-  const flights = new Map<Profile, Promise<string>>();
-  const load = async (profile: Profile) => {
+  const flights = new Map<Profile, SharedRequest<string>>();
+  const load = async (profile: Profile, cancelled: AbortSignal) => {
     let output = '';
-    const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(30000)]);
-    const response = await execute(profile, ['--no-server', ...args], process.cwd(), signal, line => {
+    const signal = AbortSignal.any([shutdown.signal, cancelled, AbortSignal.timeout(30000)]);
+    const response = await execute(profile, ['--no-server', ...args], profilePaths(profile).home, signal, line => {
       if (output.length + line.length > 128000) throw new Error('agy output too large.');
       output += line + '\n';
     });
@@ -200,19 +207,26 @@ for (const [name, args, title] of [
   };
   server.registerTool(name, { title, description: title + ' for the configured profile. Only runs on request.',
     inputSchema: toolSchema({ refresh: z.boolean().default(false) }), annotations: { readOnlyHint: true, destructiveHint: false } },
-    async (input: { refresh: boolean; profile?: Profile }) => {
+    async (input: { refresh: boolean; profile?: Profile }, extra: Extra) => {
+      if (extra.signal.aborted) return { isError: true, content: [{type:'text' as const, text:'Cancelled.'}] };
       const profile = input.profile ?? defaultProfile;
       const cached = cache.get(profile);
       if (!input.refresh && cached && cached.until > Date.now()) return { content: [{type:'text' as const, text:cached.text}] };
       let flight = flights.get(profile);
-      if (!flight) {
-        const job = load(profile).finally(() => { inflight.delete(job); flights.delete(profile); });
-        inflight.add(job);
-        flights.set(profile, job);
-        flight = job;
+      if (!flight || flight.aborted) {
+        const request = new SharedRequest(signal => load(profile, signal));
+        flight = request;
+        flights.set(profile, request);
+        const job = request.promise;
+        inflight.add(job); activeRuns.add(job);
+        const done = () => {
+          if (flights.get(profile) === request) flights.delete(profile);
+          inflight.delete(job); activeRuns.delete(job); onRunFinished();
+        };
+        void job.then(done, done);
       }
-      try { return { content: [{type:'text' as const, text:await flight}] }; }
-      catch (e) { return { isError: true, content: [{type:'text' as const, text:(e as Error).message}] }; }
+      try { return { content: [{type:'text' as const, text:await flight.join(extra.signal)}] }; }
+      catch (e) { return { isError: true, content: [{type:'text' as const, text:e instanceof Error ? e.message : 'Query failed.'}] }; }
     });
 }
 return server;
@@ -284,6 +298,11 @@ async function main() {
   transport.onclose = () => { bridge.onclose?.(); void stop(); };
   transport.onerror = error => bridge.onerror?.(error);
   transport.onmessage = message => {
+    if (stopping) return;
+    if ((!server || initializing) && 'method' in message && message.method === 'ping' && 'id' in message) {
+      void transport.send({ jsonrpc: '2.0', id: message.id, result: {} }).catch(() => void stop());
+      return;
+    }
     if ('method' in message && message.method === 'notifications/cancelled') {
       const params = message.params as { requestId?: string | number } | undefined;
       if (params?.requestId !== undefined && pendingRequests.delete(params.requestId)) activity();
@@ -300,6 +319,7 @@ async function main() {
     const supportsUi = Array.isArray(mimeTypes) && mimeTypes.includes('text/html;profile=mcp-app');
     server = createServer(uiMode === 'auto' ? supportsUi : uiMode);
     void server.connect(bridge).then(() => {
+      if (stopping) return;
       initializing = false;
       for (const queued of pending.splice(0)) bridge.onmessage?.(queued);
       if (!stopping) { ready = true; activity(); }

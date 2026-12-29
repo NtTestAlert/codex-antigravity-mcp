@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "license": "MIT",
   "author": "NtTestAlert",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NtTestAlert/codex-antigravity-mcp.git"
+  },
+  "homepage": "https://github.com/NtTestAlert/codex-antigravity-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/NtTestAlert/codex-antigravity-mcp/issues"
+  },
   "keywords": [
     "mcp",
     "model-context-protocol",

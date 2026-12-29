@@ -34,7 +34,8 @@ export async function execute(profile: Profile, args: string[], cwd: string, sig
   const child = spawn(...command(file, args), { cwd, env: profileEnv(profile), windowsHide: true, shell: false,
     detached: process.platform !== 'win32', stdio: ['ignore','pipe','pipe'] });
   let buffer = '', stderr = '', failure: Error | undefined, stopping: Promise<void> | undefined;
-  const stop = () => { stopping ??= killTree(child).catch(() => {}); };
+  const closePipes = () => { child.stdout.destroy(); child.stderr.destroy(); };
+  const stop = () => { stopping ??= killTree(child).catch(() => {}).finally(closePipes); };
   const consume = (s: string) => {
     if (!failure && s.trim()) {
       try { line(s.trimEnd()); } catch (e) { failure = e as Error; stop(); }
@@ -43,7 +44,7 @@ export async function execute(profile: Profile, args: string[], cwd: string, sig
   const authError = () => new Error('Authentication required. Set AGY_BRIDGE_PROFILE=' + profile + ' and run node dist/index.js --login.');
   child.stderr.setEncoding('utf8').on('data', chunk => {
     stderr = (stderr + chunk).slice(-16000);
-    if (/waiting for authentication|paste the authorization code/i.test(stderr)) {
+    if (!failure && /waiting for authentication|paste the authorization code/i.test(stripAnsi(stderr))) {
       failure = authError();
       stop();
     }
@@ -56,13 +57,18 @@ export async function execute(profile: Profile, args: string[], cwd: string, sig
       consume(buffer.slice(0, end));
       buffer = buffer.slice(end + 1);
     }
-    if (buffer.length > 16_000_000) { failure = new Error('agy output line exceeds 16 MB.'); stop(); }
+    if (!failure && buffer.length > 16_000_000) { failure = new Error('agy output line exceeds 16 MB.'); stop(); }
   });
   signal.addEventListener('abort', stop, { once: true });
+  let drainTimer: NodeJS.Timeout | undefined;
   const code = await new Promise<number | null>((resolve, reject) => {
     child.once('error', reject);
+    // A descendant can inherit the pipes and outlive the CLI. Bound the drain.
+    child.once('exit', code => {
+      drainTimer = setTimeout(() => { closePipes(); resolve(code); }, 3000);
+    });
     child.once('close', resolve);
-  }).finally(() => signal.removeEventListener('abort', stop));
+  }).finally(() => { clearTimeout(drainTimer); signal.removeEventListener('abort', stop); });
   await stopping;
   signal.throwIfAborted();
   consume(buffer);
@@ -99,7 +105,7 @@ export async function turn(input: Input, signal: AbortSignal, live?: Live, progr
       if (effort) args.push('--effort=' + effort);
       if (mode) args.push('--mode=' + mode);
       if (last) args.push('--conversation=' + last.session_id);
-      args.push('-p', input.prompt);
+      args.push('--print=' + input.prompt);
       live?.update({ phase: 'Starting Antigravity', model, effort });
       let id: string | undefined, final: any, lastText: number | undefined, lastProgress = 0;
       const actions = new Set<number>();
@@ -160,7 +166,10 @@ export async function turn(input: Input, signal: AbortSignal, live?: Live, progr
     };
     return await (input.session_id ? withThreadLock(home, input.session_id.toLowerCase(), input.timeout_sec*1000, run, combined) : run());
   } catch (e) {
-    return { error: signal.aborted ? 'Cancelled.' : timeout.aborted ? 'Antigravity timed out.' : (e as Error).message,
+    const aborted = combined.aborted && (e === combined.reason || (e instanceof Error && e.name === 'AbortError'));
+    const cancelled = aborted && signal.aborted && combined.reason === signal.reason;
+    return { error: cancelled ? 'Cancelled.' : aborted && timeout.aborted ? 'Antigravity timed out.' : (e as Error).message,
+      ...(cancelled ? { cancelled: true } : {}),
       profile, session_id: input.session_id, answer: '', duration_sec: duration() };
   }
 }

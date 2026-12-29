@@ -22,7 +22,7 @@ try {
     if (r.isError) throw new Error(r.structuredContent?.error ?? 'MCP call failed');
     return r.structuredContent;
   };
-  const ask=await call('agy_ask',{cwd:home,prompt:'Reply with just the word cobalt. Do not use any tools.'});
+  const ask=await call('agy_ask',{cwd:home,prompt:'--test-prompt\nReply with just the word cobalt. Do not use any tools.'});
   assert.equal(ask.answer.trim().toLowerCase(),'cobalt');
   assert.ok(ask.session_id);
   const follow=await call('agy_followup',{session_id:ask.session_id,prompt:'Repeat just the word you replied with previously. Do not use any tools.'});

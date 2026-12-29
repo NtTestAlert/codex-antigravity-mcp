@@ -4,6 +4,10 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -35,6 +39,34 @@ async function setup(t) {
 }
 
 const profileTools = ['agy_ask','agy_start','agy_followup','agy_get_quota','agy_list_models'];
+test('CLI exit bounds inherited pipe lifetime and drains late output', {timeout:8000}, async t=>{
+  const f=await setup(t);
+  const previous = process.env.AGY_BRIDGE_PATH;
+  const spawn = childProcess.spawn;
+  t.after(()=>{
+    if(previous===undefined) delete process.env.AGY_BRIDGE_PATH;
+    else process.env.AGY_BRIDGE_PATH=previous;
+    childProcess.spawn=spawn;
+    syncBuiltinESMExports();
+  });
+  process.env.AGY_BRIDGE_PATH=path.join(root,'test','agy.mjs');
+  const child=Object.assign(new EventEmitter(),{stdout:new PassThrough(),stderr:new PassThrough()});
+  childProcess.spawn=()=>{
+    queueMicrotask(()=>{
+      child.emit('exit',0);
+      child.stdout.write('late result\n');
+      // Simulate an inherited descriptor. No close event follows exit.
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  const {execute}=await import('../dist/runner.js');
+  const lines=[];
+  const result=await execute('main',[],f.temp,new AbortController().signal,line=>lines.push(line));
+  assert.equal(result.code,0);
+  assert.deepEqual(lines,['late result']);
+  assert.ok(child.stdout.destroyed && child.stderr.destroyed);
+});
 test('turbo is per turn, off by default, and independent of execution mode', async t=>{
   const f=await setup(t);
   const {client,call}=await f.connect('isolated',true);
@@ -48,6 +80,7 @@ test('turbo is per turn, off by default, and independent of execution mode', asy
   const {session_id}=ask.structuredContent;
   const run=await call('agy_start',{session_id,prompt:'turbo',turbo:true});
   assert.equal(run.structuredContent.turbo,true);
+  assert.equal((await call('agy_run_status',{run_id:run.structuredContent.run_id,offset:0})).structuredContent.turbo,true);
   assert.equal((await call('agy_wait',{run_id:run.structuredContent.run_id})).structuredContent.turbo,true);
   assert.equal((await call('agy_followup',{session_id,prompt:'normal'})).structuredContent.turbo,false);
   assert.equal((await call('agy_followup',{session_id,prompt:'bad',turbo:'false'})).isError,true);
@@ -103,6 +136,7 @@ test('per-call overrides are independent, including interactive follow-ups and p
   const start=await call('agy_start',{session_id,prompt:'follow',profile:'main'});
   const answer=await call('agy_wait',{run_id:start.structuredContent.run_id});
   assert.equal(answer.structuredContent.profile,'main');
+  assert.equal(answer.structuredContent.profile_override,'main');
   assert.equal(answer.structuredContent.session_id,session_id);
   assert.equal(answer.isError,false);
   for(const name of ['agy_list_models','agy_get_quota']) {
@@ -114,7 +148,7 @@ test('per-call overrides are independent, including interactive follow-ups and p
   assert.equal(follow.isError,false);
   const calls=await f.calls();
   for(const [prompt,dir] of [['main',f.main],['default',f.home],['follow',f.main],['reverse',f.home]]) {
-    assert.equal(calls.find(c=>c.args.at(-1)===prompt).home,dir);
+    assert.equal(calls.find(c=>c.args.at(-1)==='--print='+prompt).home,dir);
   }
   for(const arg of ['models','usage']) {
     assert.deepEqual(calls.filter(c=>c.args.includes(arg)).map(c=>c.home).sort(),[f.home,f.main].sort());
@@ -164,6 +198,7 @@ test('no startup CLI, isolated home, exact resume after restart, main profile se
   assert.equal((await c.call('agy_ask',{cwd:f.temp,prompt:'new'})).isError,false);
   const calls=await f.calls();
   assert.equal(calls.length,3);
+  assert.equal(calls[0].args.at(-1),'--print='+prompt);
   assert.equal(calls[0].home,f.home);
   assert.equal(calls[0].user,f.home);
   assert.equal(calls[2].home,f.main);
@@ -209,8 +244,17 @@ test('interactive stream, card resource, final result, cancellation and timeout'
     await delay(50);
   }
   assert.equal(live.text,'Hello world');
+  const progress=[];
+  const wait=client.callTool({name:'agy_wait',arguments:{run_id:hang.run_id}},undefined,{onprogress:p=>progress.push(p)});
+  for(let i=0;i<60&&!progress.length;i++) await delay(50);
   await call('agy_cancel',{run_id:hang.run_id});
-  assert.match((await call('agy_wait',{run_id:hang.run_id})).structuredContent.error,/cancelled/i);
+  assert.match((await wait).structuredContent.error,/cancelled/i);
+  assert.ok(progress[0]?.progress>0);
+  assert.equal((await call('agy_run_status',{run_id:hang.run_id,offset:0})).structuredContent.status,'cancelled');
+  const failed=(await call('agy_start',{cwd:f.temp,prompt:'error'})).structuredContent;
+  assert.equal((await call('agy_wait',{run_id:failed.run_id})).isError,true);
+  await call('agy_cancel',{run_id:failed.run_id});
+  assert.equal((await call('agy_run_status',{run_id:failed.run_id,offset:0})).structuredContent.status,'failed');
   assert.match((await call('agy_ask',{cwd:f.temp,prompt:'hang',timeout_sec:1})).structuredContent.error,/timed out/i);
 });
 test('model and quota queries are on demand and cached',async t=>{
@@ -222,4 +266,5 @@ test('model and quota queries are on demand and cached',async t=>{
     assert.deepEqual((await call(name)).content,first.content);
   }
   assert.equal((await f.calls()).length,2);
+  assert.ok((await f.calls()).every(c=>c.cwd===f.home));
 });

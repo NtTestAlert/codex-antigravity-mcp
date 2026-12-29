@@ -8,13 +8,13 @@ if (args.includes('models')) console.log('test-slug    Test Model');
 else if (args.includes('usage')) emit({remaining: 0.7});
 else if (args.includes('login')) process.exit(0);
 else {
-  const prompt = args[args.indexOf('-p')+1];
+  const prompt = args.find(arg=>arg.startsWith('--print='))?.slice('--print='.length);
   if(prompt==='fallback') console.error('Auto mode is unavailable. Falling back to default mode.');
   if (prompt === 'signed-out') {
-    console.error('private login URL. Waiting for authentication (timeout 60s)...');
+    console.error('private login URL. Waiting for \x1b[31mauthentication\x1b[0m (timeout 60s)...');
     await new Promise(resolve=>setTimeout(resolve,30000));
   }
-  if (!args.includes('-p') || !args.includes('stream-json') || args.includes('--continue')) process.exit(3);
+  if (!prompt || !args.includes('stream-json') || args.includes('--continue')) process.exit(3);
   const conversation_id = prompt === 'mismatch' ? randomUUID() : args.find(a=>a.startsWith('--conversation='))?.split('=')[1] ?? randomUUID();
   emit({event:'init', conversation_id, init:{}});
   const step = data => emit({event:'step_update', step_update:{conversation_id,...data}});
