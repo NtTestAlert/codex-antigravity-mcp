@@ -35,6 +35,54 @@ async function setup(t) {
 }
 
 const profileTools = ['agy_ask','agy_start','agy_followup','agy_get_quota','agy_list_models'];
+test('turbo is per turn, off by default, and independent of execution mode', async t=>{
+  const f=await setup(t);
+  const {client,call}=await f.connect('isolated',true);
+  for(const tool of (await client.listTools()).tools) {
+    const promptTool=['agy_ask','agy_followup','agy_start'].includes(tool.name);
+    assert.equal(tool.inputSchema.properties?.turbo?.type,promptTool ? 'boolean' : undefined);
+  }
+  const ask=await call('agy_ask',{cwd:f.temp,prompt:'fallback',mode:'auto'});
+  assert.equal(ask.structuredContent.turbo,false);
+  assert.match(ask.structuredContent.warnings.join(' '),/auto mode unavailable/);
+  const {session_id}=ask.structuredContent;
+  const run=await call('agy_start',{session_id,prompt:'turbo',turbo:true});
+  assert.equal(run.structuredContent.turbo,true);
+  assert.equal((await call('agy_wait',{run_id:run.structuredContent.run_id})).structuredContent.turbo,true);
+  assert.equal((await call('agy_followup',{session_id,prompt:'normal'})).structuredContent.turbo,false);
+  assert.equal((await call('agy_followup',{session_id,prompt:'bad',turbo:'false'})).isError,true);
+  const calls=await f.calls();
+  assert.deepEqual(calls.map(c=>c.args.includes('--dangerously-skip-permissions')),[false,true,false]);
+  assert.ok(calls.every(c=>c.args.includes('--mode=auto')));
+});
+
+test('turbo default can be overridden in both directions or locked at startup', async t=>{
+  const f=await setup(t);
+  const dir=path.join(f.home,'.codex-antigravity-mcp');
+  await fs.mkdir(dir,{recursive:true});
+  const configure=opts=>fs.writeFile(path.join(dir,'config.json'),JSON.stringify(opts));
+  await configure({turbo:true});
+  const {call}=await f.connect('isolated',true);
+  const ask=await call('agy_ask',{cwd:f.temp,prompt:'default'});
+  const {session_id}=ask.structuredContent;
+  assert.equal(ask.structuredContent.turbo,true);
+  assert.equal((await call('agy_followup',{session_id,prompt:'override',turbo:false})).structuredContent.turbo,false);
+  await call('agy_get_quota');
+  await call('agy_list_models');
+  await configure({allow_turbo_override:false});
+  const locked=await f.connect('isolated',true);
+  assert.match(locked.client.getInstructions(),/Turbo is fixed to false/);
+  for(const tool of (await locked.client.listTools()).tools) {
+    assert.equal(tool.inputSchema.properties?.turbo,undefined);
+  }
+  for(const name of ['agy_ask','agy_followup','agy_start']) {
+    const args=name==='agy_ask' ? {cwd:f.temp} : {session_id};
+    assert.equal((await locked.call(name,{...args,prompt:'reject',turbo:true})).isError,true);
+  }
+  assert.equal((await locked.call('agy_followup',{session_id,prompt:'locked'})).structuredContent.turbo,false);
+  assert.deepEqual((await f.calls()).map(c=>c.args.includes('--dangerously-skip-permissions')),[true,false,false,false,false]);
+});
+
 test('per-call overrides are independent, including interactive follow-ups and profile caches', async t=>{
   const f=await setup(t);
   const {client,call}=await f.connect('isolated',true);

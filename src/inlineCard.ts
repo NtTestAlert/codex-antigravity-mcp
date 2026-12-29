@@ -65,8 +65,11 @@ export const cardHtml = String.raw`<!doctype html>
       let streamRevision = -1, streamNodes = [], streamSegments;
       const send = message => window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
       const format = value => JSON.stringify(value, null, 2);
+      let turbo = false;
       const showRunInfo = data => {
         const parts = [];
+        if (typeof data?.turbo === 'boolean') turbo = data.turbo;
+        if (turbo) parts.push('Turbo · all tools approved');
         if (typeof data?.model === 'string' && data.model) lastModel = data.model;
         if (typeof data?.effort === 'string' && data.effort) lastEffort = data.effort;
         if (typeof data?.phase === 'string' && !finished) parts.push(data.phase);
@@ -320,13 +323,13 @@ export const cardHtml = String.raw`<!doctype html>
               json.textContent = format({ input, start: result });
               polling = canCallTools;
               cancel.hidden = !canCallTools; cancel.disabled = false; cancel.textContent = 'Cancel';
-              showRunInfo({ model: input?.model, effort: input?.effort });
+              showRunInfo({ model: input?.model, effort: input?.effort, turbo: result.turbo });
               status.textContent = polling ? 'Running' : 'Running · live output unavailable';
               if (polling) schedule();
               break;
             }
             finished = true; stopPolling();
-            hideCancel(); showRunInfo({ elapsed_sec: result?.duration_sec, model: lastModel ?? input?.model, effort: lastEffort ?? input?.effort });
+            hideCancel(); showRunInfo({ elapsed_sec: result?.duration_sec, model: lastModel ?? input?.model, effort: lastEffort ?? input?.effort, turbo: result?.turbo });
             json.textContent = format({ input, result });
             const failed = params.isError || result?.error;
             finishOutput(result ?? {});

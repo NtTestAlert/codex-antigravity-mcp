@@ -56,17 +56,31 @@ To lock the server to its default profile, set `"allow_profile_override": false`
 
 ## Tools
 
-- `agy_ask` takes an absolute `cwd` and a `prompt`. Optional `mode` is `plan`, `auto` or `accept-edits`. Leaving it out uses the CLI's settings. The bridge disables slash command expansion and never passes the blanket permission bypass flag. CLI permissions can still allow commands and edits.
+- `agy_ask` takes an absolute `cwd` and a `prompt`. Optional `mode` is `plan`, `auto` or `accept-edits`. Leaving it out uses the CLI's settings. The bridge disables slash command expansion. [Auto mode](https://antigravity.google/docs/cli/modes/) requires AGY's terminal sandbox. On Windows 10 the CLI falls back to default mode.
 - `agy_followup` takes `session_id` and `prompt`. Both tools accept optional `model`, `effort`, and `timeout_sec` (1–3600, default 900). Use an exact model slug. The prompt is passed as one command-line argument without a shell, so local process inspection and OS command length limits apply.
 - In an interactive MCP Apps host, use `agy_start` with either the ask or follow-up parameters, then `agy_wait` with the returned `run_id`. The inline card shows the prompt, streamed responses, grouped actions, elapsed time, cancellation and details. `agy_cancel` stops a running request. Completed runs remain available for 30 minutes on that connection. `agy_ui_probe` tests rendering without contacting the CLI. Other hosts use the blocking tools.
 - `agy_list_models` and `agy_get_quota` run `agy models` and `agy usage --json` on demand. Successful results are cached in memory per MCP process for one hour and one minute respectively. Use `refresh: true` to refresh.
 
 On supported hosts, a successful card requests the selected profile's quota after completion. The card shows the remaining five-hour and weekly percentages for each pool, with local reset times when available. It shares the quota tool's one-minute cache. If quota is unavailable, the answer still displays.
 
-Optional configuration in `<startup profile home>/.codex-antigravity-mcp/config.json` (defaults shown):
+## Permissions and configuration
+
+`agy_ask`, `agy_followup` and `agy_start` accept an optional boolean `turbo`. **Setting it to true auto-approves all AGY tool calls, including writes and shell commands**, using [`--dangerously-skip-permissions`](https://antigravity.google/docs/cli/headless/). Only use this for trusted requests and workspaces. An isolated profile separates settings and history but gives no OS-level protection.
+
+The bridge resolves `turbo` independently on every turn, including follow-ups. For example, `{"session_id":"…","prompt":"Run the tests","turbo":true}` enables it once. Omit the field to use the startup default again, or pass `false` to use the CLI's normal permission checks. The conversation's `mode` stays unchanged. A denial never triggers an automatic retry with Turbo.
+
+Set `"turbo": true` to enable it by default. To prevent a client from enabling it, keep `"turbo": false` and set `"allow_turbo_override": false`. This hides the parameter and rejects explicit overrides. Restart the MCP server after editing the config.
+
+Optional configuration in `<startup profile home>/.codex-antigravity-mcp/config.json` (defaults shown)
 
 ```json
-{ "ui_enabled": "auto", "idle_exit_sec": 0, "allow_profile_override": true }
+{
+  "ui_enabled": "auto",
+  "idle_exit_sec": 0,
+  "allow_profile_override": true,
+  "turbo": false,
+  "allow_turbo_override": true
+}
 ```
 
 Set `ui_enabled` to true or false to override the client's advertised MCP Apps support.

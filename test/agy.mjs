@@ -9,6 +9,7 @@ else if (args.includes('usage')) emit({remaining: 0.7});
 else if (args.includes('login')) process.exit(0);
 else {
   const prompt = args[args.indexOf('-p')+1];
+  if(prompt==='fallback') console.error('Auto mode is unavailable. Falling back to default mode.');
   if (prompt === 'signed-out') {
     console.error('private login URL. Waiting for authentication (timeout 60s)...');
     await new Promise(resolve=>setTimeout(resolve,30000));

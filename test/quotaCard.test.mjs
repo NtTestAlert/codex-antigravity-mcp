@@ -45,12 +45,14 @@ test('live card requests quota only after completion, with the supplied override
   const h=harness(host);
   h.initialize();
   h.receive({method:'ui/notifications/tool-result',params:{_meta:{bridgeInput:{prompt:'test',profile:'main'}},
-    structuredContent:{run_id:'live',status:'working'}}});
+    structuredContent:{run_id:'live',status:'working',turbo:true}}});
+  assert.match(h.elements['run-info'].textContent,/Turbo/);
   assert.equal(quotaCalls(h).length,0);
   h.tick(700);
   const poll=h.sent.find(m=>m.params?.name==='agy_run_status');
   h.receive({id:poll.id,result:{structuredContent:{available:true,status:'completed',result:{session_id:'abc',answer:'done'}}}});
   const [query]=quotaCalls(h);
+  assert.match(h.elements['run-info'].textContent,/Turbo/);
   assert.equal(query.params.arguments.profile,'main');
   h.receive({id:query.id,result:{content:[{type:'text',text:JSON.stringify(payload)}]}});
   const lines=h.elements.quota.textContent.split('\n');
@@ -67,6 +69,7 @@ test('blocking results omit the profile argument by default and tolerate quota f
   h.receive({method:'ui/notifications/tool-result',params:{structuredContent:{session_id:'xyz',answer:'done'}}});
   const [query]=quotaCalls(h);
   assert.equal('profile' in query.params.arguments,false);
+  assert.doesNotMatch(h.elements['run-info'].textContent,/Turbo/);
   h.receive({id:query.id,result:{isError:true,content:[{type:'text',text:'failed'}]}});
   assert.equal(h.elements.quota.textContent,'');
   assert.equal(h.elements.output.textContent,'done');

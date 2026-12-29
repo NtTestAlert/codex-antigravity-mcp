@@ -17,6 +17,8 @@ const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.u
 const configFile = path.join(state, 'config.json');
 const config = z.object({
   allow_profile_override: z.boolean().default(true),
+  turbo: z.boolean().default(false),
+  allow_turbo_override: z.boolean().default(true),
   ui_enabled: z.enum(['auto','true','false']).or(z.boolean()).default('auto'),
   idle_exit_sec: z.number().int().min(0).max(86400).default(0),
 }).parse(JSON.parse(await fs.readFile(configFile, 'utf8').catch(e => {
@@ -28,13 +30,19 @@ const idleExitSec = config.idle_exit_sec;
 const profileHint = config.allow_profile_override
   ? ` Default profile is ${defaultProfile}. Only override profile when requested. Repeat the same profile on follow-ups.`
   : ` Profile is fixed to ${defaultProfile} by configuration.`;
-function toolSchema<T extends z.ZodRawShape>(shape: T) {
-  const base = z.object(shape);
-  // A normal Zod object strips unknown keys. Reject a disabled override instead
-  // of silently sending a prompt to the wrong profile.
-  return config.allow_profile_override
+const turboHint = ' Turbo auto-approves all AGY tool calls including commands and writes.' +
+  (config.allow_turbo_override
+    ? ` Default turbo=${config.turbo} on each turn. Only enable turbo when explicitly requested. Never retry a denial automatically with turbo.`
+    : ` Turbo is fixed to ${config.turbo} by configuration.`);
+function toolSchema<T extends z.ZodRawShape>(shape: T, promptTool = false) {
+  // Reject disabled overrides instead of silently ignoring them.
+  const base = z.object(shape).strict();
+  const profiled = config.allow_profile_override
     ? base.extend({ profile: z.enum(['isolated','main']).optional().describe(profileHint.trim()) })
-    : base.strict();
+    : base;
+  return promptTool && config.allow_turbo_override
+    ? profiled.extend({ turbo: z.boolean().optional().describe(turboHint.trim()) })
+    : profiled;
 }
 const shutdown = new AbortController();
 const inflight = new Set<Promise<unknown>>();
@@ -47,19 +55,20 @@ function result(out: Record<string, unknown>, input: Input) {
 }
 
 async function invoke(input: Input, extra: Extra, live?: ReturnType<typeof startLiveRun>) {
+  const turbo = input.turbo ?? config.turbo;
   const started = Date.now();
   const token = extra._meta?.progressToken;
-  const output = await turn(input, AbortSignal.any([shutdown.signal, extra.signal]), live, message => {
+  const output = await turn({ ...input, turbo }, AbortSignal.any([shutdown.signal, extra.signal]), live, message => {
     if (token !== undefined) void extra.sendNotification({ method: 'notifications/progress', params: {
       progressToken: token, progress: Math.max(1,Date.now()-started), message } }).catch(() => {});
   });
-  return result(output, input);
+  return result({ ...output, turbo }, input);
 }
 
 function createServer(uiEnabled: boolean) {
 const server = new McpServer({ name: 'codex-antigravity-mcp', version }, {
   instructions: (uiEnabled ? 'In interactive MCP Apps sessions use agy_start then agy_wait for the answer. In CLI or non-interactive sessions use agy_ask and agy_followup.' : 'Use agy_ask and agy_followup.') +
-    ' Save session_id for follow-ups. Use agy_list_models for model slugs. Antigravity can edit files and run commands. Do not delegate recursively.' + profileHint,
+    ' Save session_id for follow-ups. Use agy_list_models for model slugs. Antigravity can edit files and run commands. Do not delegate recursively.' + profileHint + turboHint,
 });
 function tracked(input: Input, extra: Extra) {
   const live = uiEnabled ? startLiveRun(extra.requestId, { prompt: input.prompt, cwd: input.cwd, session_id: input.session_id }) : undefined;
@@ -74,13 +83,13 @@ const followDescription = `${uiEnabled ? 'Blocking follow-up for CLI, non-intera
 server.registerTool('agy_ask', {
   ...(uiEnabled ? { _meta: cardMeta } : {}),
   title: 'Ask Antigravity', description: askDescription,
-  inputSchema: toolSchema(askShape),
+  inputSchema: toolSchema(askShape, true),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 }, (input: Input, extra: Extra) => tracked(input, extra));
 server.registerTool('agy_followup', {
   ...(uiEnabled ? { _meta: cardMeta } : {}),
   title: 'Follow up with Antigravity', description: followDescription,
-  inputSchema: toolSchema(followShape),
+  inputSchema: toolSchema(followShape, true),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 }, (input: Input, extra: Extra) => tracked(input, extra));
 
@@ -97,7 +106,7 @@ const MAX_INTERACTIVE_RUNS = 64;
 const startDescription = `For interactive MCP Apps sessions only: start a new Antigravity ask (cwd) or follow-up (session_id) and show a live card. Immediately returns run_id, not the answer. Call agy_wait for the final answer. For CLI, non-interactive, or clients without MCP Apps use agy_ask or agy_followup directly. Antigravity may edit files; no read-only sandbox is enforced.`;
 if (uiEnabled) server.registerTool('agy_start', {
   title: 'Start Antigravity with live card', description: startDescription,
-  inputSchema: toolSchema(startShape),
+  inputSchema: toolSchema(startShape, true),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   _meta: cardMeta,
 }, async (input: Input) => {
@@ -123,7 +132,7 @@ if (uiEnabled) server.registerTool('agy_start', {
     run.expiry = setTimeout(() => { if (interactiveRuns.get(runId) === run) { interactiveRuns.delete(runId); live.close(); } }, INTERACTIVE_RETENTION_MS);
     run.expiry.unref();
   }).finally(() => { inflight.delete(execution); activeRuns.delete(execution); onRunFinished(); });
-  const data = { run_id: runId, status: 'working', profile: input.profile ?? defaultProfile,
+  const data = { run_id: runId, status: 'working', profile: input.profile ?? defaultProfile, turbo: input.turbo ?? config.turbo,
     instruction: 'This is not the final answer. Call agy_wait with run_id.' };
   return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }], structuredContent: data,
     _meta: { bridgeInput: input } };

@@ -13,7 +13,7 @@ type Live = ReturnType<typeof startLiveRun>;
 const idSchema = z.string().uuid();
 const model = z.string().min(1).max(200).regex(/^[^\0\r\n]+$/).optional();
 const effort = z.enum(['none','low','medium','high','xhigh','max']).optional();
-const mode = z.enum(['plan','accept-edits','auto']).optional();
+const mode = z.enum(['plan','accept-edits','auto']).optional().describe('Execution mode. Auto requires the AGY terminal sandbox and falls back to default on Windows 10.');
 const directory = z.string().min(1).refine(p => path.isAbsolute(p) && !p.includes('\0'), 'Use an absolute directory.');
 const common = {
   prompt: z.string().min(1).refine(p => p.trim() !== '' && !p.includes('\0'), 'A nonempty prompt without NUL is required.'),
@@ -24,7 +24,7 @@ export const askShape = { ...common, cwd: directory, mode };
 export const followShape = { ...common, session_id: idSchema };
 export const startShape = { ...common, cwd: directory.optional(), session_id: idSchema.optional(), mode };
 const schema = z.object(startShape);
-export type Input = z.output<typeof schema> & { profile?: Profile };
+export type Input = z.output<typeof schema> & { profile?: Profile; turbo?: boolean };
 const metadata = z.object({ session_id: idSchema, cwd: directory, model, effort, mode, profile: z.enum(['isolated','main']) });
 
 export async function execute(profile: Profile, args: string[], cwd: string, signal: AbortSignal, line: (s: string) => void) {
@@ -69,7 +69,8 @@ export async function execute(profile: Profile, args: string[], cwd: string, sig
   if (failure) throw failure;
   const diagnostic = stripAnsi(stderr);
   if (code !== 0 && /authentication required|not (?:logged|signed) in|please (?:log|sign) in|agy(?:\.exe)? login/i.test(diagnostic)) throw authError();
-  return { code, denied: /permission denied|blocked by|requires approval|not allowed|denied by|soft.denied/i.test(diagnostic) };
+  return { code, denied: /permission denied|permission check failed|denied permission|blocked by|requires approval|not allowed|denied by|soft.denied/i.test(diagnostic),
+    autoFallback: /auto(?: mode)?[^\n]*(?:unavailable|not (?:available|supported)|fall(?:ing|s)? back|default mode)/i.test(diagnostic) };
 }
 
 export async function turn(input: Input, signal: AbortSignal, live?: Live, progress?: (s: string) => void) {
@@ -93,6 +94,7 @@ export async function turn(input: Input, signal: AbortSignal, live?: Live, progr
       if (!(await fs.stat(cwd)).isDirectory()) throw new Error('Working directory is unavailable.');
       const model = input.model ?? last?.model, effort = input.effort ?? last?.effort, mode = last?.mode ?? input.mode;
       const args = ['--no-server', '--disable-slash-commands', '--output-format', 'stream-json', '--print-timeout', input.timeout_sec + 's'];
+      if (input.turbo) args.push('--dangerously-skip-permissions');
       if (model) args.push('--model=' + model);
       if (effort) args.push('--effort=' + effort);
       if (mode) args.push('--mode=' + mode);
@@ -108,7 +110,7 @@ export async function turn(input: Input, signal: AbortSignal, live?: Live, progr
         if (!parsed.success || (id && id !== value) || (last && last.session_id !== value)) throw new Error('Unexpected Antigravity conversation ID.');
         id = parsed.data;
       };
-      const { code, denied } = await execute(profile, args, cwd, combined, line => {
+      const { code, denied, autoFallback } = await execute(profile, args, cwd, combined, line => {
         let event;
         try { event = JSON.parse(line); } catch { return; }
         if (event?.event === 'init') {
@@ -139,6 +141,7 @@ export async function turn(input: Input, signal: AbortSignal, live?: Live, progr
         }
       });
       if (denied) warnings.add('Antigravity reported a blocked action. Check the profile permissions.');
+      if (mode === 'auto' && autoFallback) warnings.add('Antigravity reported auto mode unavailable. The CLI falls back to default mode.');
       if (code !== 0 || final?.status !== 'SUCCESS' || typeof final.response !== 'string' || !id) {
         const error = typeof final?.error === 'string' ? final.error.slice(0,2000) : '';
         throw new Error(error || 'agy exited without a successful conversation result (exit ' + code + '). Run --doctor to check CLI support and login.');
